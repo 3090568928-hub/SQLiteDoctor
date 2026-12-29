@@ -8,14 +8,16 @@ import sys
 sys.dont_write_bytecode = True
 
 import hashlib
+import html
 import io
 import json
 import os
 import re
 import sqlite3
+import subprocess
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 
 TOOL_DIR = Path(__file__).resolve().parents[1]
@@ -405,6 +407,150 @@ class SqliteDoctorTests(unittest.TestCase):
         self.assertTrue(json_out.exists())
         payload = json.loads(buf.getvalue())
         self.assertEqual(payload["summary"]["db_count"], 2)
+
+    def test_19_extended_length_win32_path_and_special_ro_uri_strictly_readonly(self) -> None:
+        special_dir = self.root / "dir #hash %25 &mode=rw 空格"
+        special_dir.mkdir(parents=True, exist_ok=True)
+        db = special_dir / "ro_target.db"
+        conn = sqlite3.connect(str(db))
+        conn.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)")
+        conn.execute("INSERT INTO items (name) VALUES ('immutable-seed')")
+        conn.commit()
+        conn.close()
+        sha_before = _sha256(db)
+
+        ext_path = Path("\\\\?\\" + str(db.resolve())) if os.name == "nt" else db
+        uri = sd.build_ro_uri(ext_path)
+        self.assertNotIn("%3F/C", uri)
+        self.assertTrue(uri.endswith("?mode=ro&immutable=0"))
+
+        ro_conn, _ = sd.connect_readonly(ext_path)
+        try:
+            with self.assertRaises(sqlite3.OperationalError):
+                ro_conn.execute("INSERT INTO items (name) VALUES ('illegal-write')")
+            with self.assertRaises(sqlite3.OperationalError):
+                ro_conn.execute("CREATE TABLE pwned (id INT)")
+        finally:
+            ro_conn.close()
+
+        rep = sd.inspect_database(ext_path)
+        self.assertEqual(rep["status"], "ok")
+        self.assertEqual(rep["total_rows"], 1)
+        self.assertEqual(_sha256(db), sha_before)
+
+        # Non-existent DB in special-#-% directory must NOT be created by connect_readonly
+        missing_db = special_dir / "never_create.db"
+        with self.assertRaises(sqlite3.OperationalError):
+            c_miss, _ = sd.connect_readonly(missing_db)
+            c_miss.close()
+        self.assertFalse(missing_db.exists())
+
+    def test_20_report_out_blocks_db_self_overwrite_case_hardlink_junction_and_existing_sqlite(self) -> None:
+        db = self.root / "precious.db"
+        conn = sqlite3.connect(str(db))
+        conn.execute("CREATE TABLE vault (id INTEGER PRIMARY KEY, secret_note TEXT)")
+        conn.execute("INSERT INTO vault (secret_note) VALUES ('must-survive')")
+        conn.commit()
+        conn.close()
+        sha_before = _sha256(db)
+
+        # 1. Case-variant self-overwrite via CLI --json-out
+        upper_target = Path(str(db).upper())
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            rc = sd.main(["inspect", str(db), "--json-out", str(upper_target)])
+        self.assertEqual(rc, 2)
+        self.assertEqual(_sha256(db), sha_before)
+
+        # 2. WAL sidecar target blocked
+        with self.assertRaises(ValueError):
+            sd._write_json_out({"ok": True}, f"{db}-wal", protected_dbs=(db,))
+
+        # 3. Hardlink with .json extension pointing to precious.db blocked via samefile + SQLite magic
+        hardlink_json = self.root / "disguised_hardlink.json"
+        os.link(db, hardlink_json)
+        with self.assertRaises(ValueError):
+            sd._write_json_out({"ok": True}, str(hardlink_json), protected_dbs=(db,))
+        with self.assertRaises(ValueError):
+            sd.run_fleet_audit(targets=[db], html_out=hardlink_json)
+        self.assertEqual(_sha256(db), sha_before)
+
+        # 4. Unlisted existing SQLite file with .html extension blocked via 16-byte SQLite header guard
+        other_sqlite = self.root / "unlisted_sqlite.html"
+        c2 = sqlite3.connect(str(other_sqlite))
+        c2.execute("CREATE TABLE t (x INT)")
+        c2.commit()
+        c2.close()
+        other_sha = _sha256(other_sqlite)
+        with self.assertRaises(ValueError):
+            sd.run_fleet_audit(targets=[db], html_out=other_sqlite)
+        self.assertEqual(_sha256(other_sqlite), other_sha)
+
+        # 5. Directory junction (Windows) or symlink (POSIX) blocked for report output and sandbox_vacuum
+        real_dir = self.root / "real_dir"
+        real_dir.mkdir()
+        link_dir = self.root / "junc_dir"
+        if os.name == "nt":
+            subprocess.run(["cmd", "/c", "mklink", "/J", str(link_dir), str(real_dir)], check=True, capture_output=True)
+            try:
+                with self.assertRaises(ValueError):
+                    sd._write_json_out({"ok": True}, str(link_dir / "out.json"), protected_dbs=(db,))
+                vac_rep = sd.sandbox_vacuum(db, sandbox_dir=link_dir)
+                self.assertEqual(vac_rep["status"], "error")
+                self.assertEqual(vac_rep["error"], "unsafe_sandbox_dir_reparse_point")
+            finally:
+                os.rmdir(link_dir)
+        else:
+            os.symlink(real_dir, link_dir)
+            try:
+                with self.assertRaises(ValueError):
+                    sd._write_json_out({"ok": True}, str(link_dir / "out.json"), protected_dbs=(db,))
+                vac_rep = sd.sandbox_vacuum(db, sandbox_dir=link_dir)
+                self.assertEqual(vac_rep["status"], "error")
+                self.assertEqual(vac_rep["error"], "unsafe_sandbox_dir_reparse_point")
+            finally:
+                link_dir.unlink()
+
+    def test_21_newline_identifier_sql_comment_breakout_neutralized_and_surrogate_safe(self) -> None:
+        db = self.root / "comment_inj.db"
+        conn = sqlite3.connect(str(db))
+        conn.execute("CREATE TABLE parents (id INTEGER PRIMARY KEY)")
+        conn.execute("CREATE TABLE important (id INTEGER PRIMARY KEY)")
+        conn.execute("INSERT INTO important (id) VALUES (1)")
+        conn.execute("CREATE TABLE vault (id INTEGER PRIMARY KEY)")
+        conn.execute("INSERT INTO vault (id) VALUES (1)")
+        evil_tbl = "orders\nDROP TABLE important;--"
+        evil_col = "ref\r\nDELETE FROM vault;--"
+        conn.execute(
+            f"CREATE TABLE {sd.q_ident(evil_tbl)} ("
+            f"id INTEGER PRIMARY KEY, "
+            f"status TEXT, "
+            f"{sd.q_ident(evil_col)} INTEGER REFERENCES parents(id))"
+        )
+        conn.execute(f"INSERT INTO {sd.q_ident(evil_tbl)} (status, {sd.q_ident(evil_col)}) VALUES ('ok', 1)")
+        conn.commit()
+        conn.close()
+
+        html_out = self.root / "safe_advisor.html"
+        json_out = self.root / "safe_advisor.json"
+        rep = sd.run_fleet_audit(targets=[db])
+        rep["databases"][0]["integrity_messages"] = ["bad-\ud800-surrogate"]
+        sd._write_safe_report_file(html_out, sd.render_fleet_html(rep), protected_dbs=[db])
+        sd._write_safe_report_file(json_out, json.dumps(sd._sanitize_obj_surrogates(rep)), protected_dbs=[db])
+
+        doc = html_out.read_text(encoding="utf-8")
+        m = re.search(r"<pre class='sql-block'><code>(.*?)</code></pre>", doc, re.DOTALL)
+        self.assertIsNotNone(m)
+        rendered_sql = html.unescape(m.group(1))
+
+        # Execute the advisor's copy-paste SQL block directly in SQLite:
+        # indexes must be created while 'important' and 'vault' remain 100% intact!
+        verify_conn = sqlite3.connect(str(db))
+        try:
+            verify_conn.executescript(rendered_sql)
+            self.assertEqual(verify_conn.execute("SELECT COUNT(*) FROM important").fetchone()[0], 1)
+            self.assertEqual(verify_conn.execute("SELECT COUNT(*) FROM vault").fetchone()[0], 1)
+        finally:
+            verify_conn.close()
 
 
 if __name__ == "__main__":

@@ -18,13 +18,15 @@ import html
 import json
 import os
 import re
+import secrets
 import sqlite3
+import stat
 import time
 import urllib.parse
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 VERSION = "1.0.0"
 __version__ = VERSION
@@ -102,6 +104,24 @@ DEFAULT_WAL_CRIT_BYTES = 64 * 1024 * 1024
 LARGE_TABLE_ROWS = 1000
 MAX_TABLES_FOR_EXPLAIN = 80
 MAX_COLS_PER_TABLE_EXPLAIN = 8
+_SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
+_FORBIDDEN_REPORT_EXTS = frozenset({
+    ".db",
+    ".sqlite",
+    ".sqlite3",
+    ".wal",
+    ".shm",
+    ".journal",
+    ".py",
+    ".pyc",
+    ".pyo",
+    ".exe",
+    ".dll",
+    ".bat",
+    ".cmd",
+    ".ps1",
+    ".vbs",
+})
 
 
 def now_iso() -> str:
@@ -127,17 +147,57 @@ def escape_html(value: Any) -> str:
     return html.escape(redact_text(value), quote=True)
 
 
+def _clean_surrogates(value: str) -> str:
+    return _SURROGATE_RE.sub("\ufffd", value) if _SURROGATE_RE.search(value) else value
+
+
+def _sql_comment_safe(value: Any) -> str:
+    """Strip CR/LF/NUL so table or column names can never break out of '--' SQL comments."""
+    return re.sub(r"[\r\n\x00]+", " ", _clean_surrogates(str(value if value is not None else "")))
+
+
+def _is_reparse_or_symlink(path: Path) -> bool:
+    """Return True if path itself is a symbolic link or Windows NTFS reparse point / junction."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+    return bool(getattr(st, "st_file_attributes", 0) & reparse_flag)
+
+
+def _strip_win_extended_prefix(raw: str) -> str:
+    if raw.startswith(("\\\\?\\UNC\\", "\\\\?\\unc\\")):
+        return "\\\\" + raw[8:]
+    if raw.startswith("\\\\?\\"):
+        return raw[4:]
+    return raw
+
+
 def q_ident(name: str) -> str:
-    return '"' + str(name).replace('"', '""') + '"'
+    clean = _clean_surrogates(str(name).replace("\x00", ""))
+    return '"' + clean.replace('"', '""') + '"'
 
 
 def build_ro_uri(path: Path) -> str:
-    """Build strict SQLite read-only URI: file:<uri>?mode=ro&immutable=0."""
-    resolved = path.resolve()
+    """Build strict SQLite read-only URI: file:<uri>?mode=ro&immutable=0.
+
+    Safely normalizes Windows \\\\?\\ extended-length and UNC prefixes and percent-encodes
+    '?', '#', '%', spaces, '&', '=', and Unicode so query parameters can never be truncated.
+    """
+    norm_in = _strip_win_extended_prefix(str(path))
     try:
-        file_uri = resolved.as_uri()
-    except ValueError:
-        posix = resolved.as_posix()
+        resolved_raw = str(Path(norm_in).resolve())
+    except OSError:
+        resolved_raw = os.path.abspath(norm_in)
+    clean_resolved = _strip_win_extended_prefix(resolved_raw)
+    posix = clean_resolved.replace("\\", "/")
+    if posix.startswith("//"):
+        encoded = urllib.parse.quote(posix.lstrip("/"), safe="/:")
+        file_uri = f"file://{encoded}"
+    else:
         encoded = urllib.parse.quote(posix, safe="/:")
         prefix = "file://" if encoded.startswith("/") else "file:///"
         file_uri = f"{prefix}{encoded}"
@@ -964,7 +1024,9 @@ def sandbox_vacuum(
 ) -> dict[str, Any]:
     started = time.perf_counter()
     src_path = Path(db_path).resolve()
-    sb_dir = Path(sandbox_dir).resolve() if sandbox_dir else DEFAULT_SANDBOX_DIR.resolve()
+    raw_sb = Path(sandbox_dir) if sandbox_dir else DEFAULT_SANDBOX_DIR
+    raw_sb_pre_check = os.path.lexists(raw_sb) and _is_reparse_or_symlink(raw_sb)
+    sb_dir = raw_sb.resolve() if not raw_sb_pre_check else Path(os.path.abspath(str(raw_sb)))
 
     result: dict[str, Any] = {
         "name": src_path.name,
@@ -1024,10 +1086,19 @@ def sandbox_vacuum(
         "source_total_bytes": source_total_bytes,
     })
 
+    if raw_sb_pre_check or (os.path.lexists(sb_dir) and _is_reparse_or_symlink(sb_dir)):
+        result["error"] = "unsafe_sandbox_dir_reparse_point"
+        result["elapsed_ms"] = round((time.perf_counter() - started) * 1000.0, 2)
+        return result
+
     sha_before = sha256_file(src_path)
     result["source_sha256_before"] = sha_before
 
     sb_dir.mkdir(parents=True, exist_ok=True)
+    if _is_reparse_or_symlink(sb_dir):
+        result["error"] = "unsafe_sandbox_dir_reparse_point"
+        result["elapsed_ms"] = round((time.perf_counter() - started) * 1000.0, 2)
+        return result
     sandbox_file = sb_dir / f"{src_path.stem}.{uuid.uuid4().hex[:12]}.sandbox.db"
 
     src_conn: sqlite3.Connection | None = None
@@ -1330,13 +1401,19 @@ def render_fleet_html(fleet_report: dict[str, Any]) -> str:
 
         recs = explain.get("recommendations", [])
         if recs:
-            sql_lines = [f"-- {db.get('name')} ({redact_path(db.get('path_redacted', ''))})"]
+            safe_db_title = _sql_comment_safe(db.get("name"))
+            safe_db_path = _sql_comment_safe(redact_path(db.get("path_redacted", "")))
+            sql_lines = [f"-- {safe_db_title} ({safe_db_path})"]
             for rec in recs[:25]:
+                safe_sev = _sql_comment_safe(rec.get("severity"))
+                safe_tbl = _sql_comment_safe(rec.get("table"))
+                safe_col = _sql_comment_safe(rec.get("column"))
+                safe_cat = _sql_comment_safe(rec.get("category"))
                 sql_lines.append(
-                    f"-- [{rec.get('severity')}] {rec.get('table')}.{rec.get('column')} "
-                    f"(rows={rec.get('row_count')}, {rec.get('category')})"
+                    f"-- [{safe_sev}] {safe_tbl}.{safe_col} "
+                    f"(rows={int(rec.get('row_count', 0))}, {safe_cat})"
                 )
-                sql_lines.append(str(rec.get("suggested_sql", "")))
+                sql_lines.append(_clean_surrogates(str(rec.get("suggested_sql", ""))))
             joined_sql = escape_html("\n".join(sql_lines))
             rec_blocks.append(
                 "<div class='rec-card'>"
@@ -1660,21 +1737,115 @@ def run_fleet_audit(
     }
 
     if json_out is not None:
-        json_out.parent.mkdir(parents=True, exist_ok=True)
-        json_out.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+        _write_safe_report_file(
+            json_out,
+            json.dumps(_sanitize_obj_surrogates(report), ensure_ascii=False, indent=2),
+            protected_dbs=db_list,
+        )
 
     if html_out is not None:
-        html_out.parent.mkdir(parents=True, exist_ok=True)
-        html_out.write_text(render_fleet_html(report), encoding="utf-8")
+        _write_safe_report_file(
+            html_out,
+            render_fleet_html(report),
+            protected_dbs=db_list,
+        )
 
     return report
 
 
-def _write_json_out(data: dict[str, Any], json_out: str | None) -> None:
+def _write_safe_report_file(
+    out_path: Path,
+    content: str,
+    *,
+    protected_dbs: Sequence[Path] = (),
+) -> None:
+    """Atomically write report text while refusing symlinks, junctions, and SQLite DB overwrites."""
+    low_name = out_path.name.lower()
+    if out_path.suffix.lower() in _FORBIDDEN_REPORT_EXTS or low_name.endswith(("-wal", "-shm", "-journal")):
+        raise ValueError(f"Refusing to write report to database or protected file extension: {out_path}")
+
+    if os.path.lexists(out_path):
+        if _is_reparse_or_symlink(out_path):
+            raise ValueError(f"Refusing to write report through symlink or NTFS reparse point: {out_path}")
+        if out_path.is_dir():
+            raise ValueError(f"Report output target is a directory: {out_path}")
+
+    if os.path.lexists(out_path.parent) and _is_reparse_or_symlink(out_path.parent):
+        raise ValueError(f"Refusing to write report inside symlink or reparse-point directory: {out_path.parent}")
+
+    out_abs_norm = os.path.normcase(os.path.abspath(_strip_win_extended_prefix(str(out_path))))
+    out_exists = os.path.exists(out_path)
+    for db_p in protected_dbs:
+        base_str = _strip_win_extended_prefix(str(db_p))
+        for suffix in ("", "-wal", "-shm", "-journal"):
+            cand = Path(f"{base_str}{suffix}")
+            cand_norm = os.path.normcase(os.path.abspath(str(cand)))
+            if out_abs_norm == cand_norm:
+                raise ValueError(f"Refusing to overwrite audited database or sidecar: {cand}")
+            if out_exists and os.path.exists(cand):
+                try:
+                    if os.path.samefile(out_path, cand):
+                        raise ValueError(f"Refusing to overwrite hardlinked/aliased database file: {cand}")
+                except OSError:
+                    pass
+
+    if out_exists:
+        try:
+            with out_path.open("rb") as fh:
+                magic = fh.read(16)
+            if magic == b"SQLite format 3\x00":
+                raise ValueError(f"Refusing to overwrite existing SQLite database file: {out_path}")
+        except OSError:
+            pass
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    if _is_reparse_or_symlink(out_path.parent):
+        raise ValueError(f"Refusing to write report inside symlink or reparse-point directory: {out_path.parent}")
+
+    safe_bytes = _clean_surrogates(content).encode("utf-8", errors="replace")
+    tmp_path = out_path.parent / f".{out_path.name}.tmp.{os.getpid()}.{secrets.token_hex(6)}"
+    fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(safe_bytes)
+        os.replace(tmp_path, out_path)
+    finally:
+        if os.path.lexists(tmp_path):
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+
+
+def _sanitize_obj_surrogates(obj: Any) -> Any:
+    if isinstance(obj, str):
+        return _clean_surrogates(obj)
+    if isinstance(obj, list):
+        return [_sanitize_obj_surrogates(x) for x in obj]
+    if isinstance(obj, tuple):
+        return [_sanitize_obj_surrogates(x) for x in obj]
+    if isinstance(obj, dict):
+        return {
+            (_clean_surrogates(k) if isinstance(k, str) else k): _sanitize_obj_surrogates(v)
+            for k, v in obj.items()
+        }
+    return obj
+
+
+def _write_json_out(
+    data: dict[str, Any],
+    json_out: str | None,
+    *,
+    protected_dbs: Sequence[Path | str] = (),
+) -> None:
     if json_out:
         out_path = Path(json_out)
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        prot = [Path(p) for p in protected_dbs]
+        _write_safe_report_file(
+            out_path,
+            json.dumps(_sanitize_obj_surrogates(data), ensure_ascii=False, indent=2),
+            protected_dbs=prot,
+        )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1720,60 +1891,64 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
-    if args.command == "inspect":
-        report = inspect_database(args.db_path, skip_quick_check=args.skip_quick_check)
-        _write_json_out(report, args.json_out)
-        print(json.dumps(report, ensure_ascii=False, indent=2))
-        return 0 if report.get("status") == "ok" else 2
+    try:
+        if args.command == "inspect":
+            report = inspect_database(args.db_path, skip_quick_check=args.skip_quick_check)
+            _write_json_out(report, args.json_out, protected_dbs=(args.db_path,))
+            print(json.dumps(_sanitize_obj_surrogates(report), ensure_ascii=False, indent=2))
+            return 0 if report.get("status") == "ok" else 2
 
-    if args.command == "explain-audit":
-        report = explain_audit_database(args.db_path, min_rows=args.min_rows)
-        _write_json_out(report, args.json_out)
-        print(json.dumps(report, ensure_ascii=False, indent=2))
-        return 0 if report.get("status") == "ok" else 2
+        if args.command == "explain-audit":
+            report = explain_audit_database(args.db_path, min_rows=args.min_rows)
+            _write_json_out(report, args.json_out, protected_dbs=(args.db_path,))
+            print(json.dumps(_sanitize_obj_surrogates(report), ensure_ascii=False, indent=2))
+            return 0 if report.get("status") == "ok" else 2
 
-    if args.command == "sandbox-vacuum":
-        report = sandbox_vacuum(args.db_path, sandbox_dir=args.sandbox_dir)
-        _write_json_out(report, args.json_out)
-        print(json.dumps(report, ensure_ascii=False, indent=2))
-        return 0 if report.get("status") == "ok" and report.get("source_unchanged") else 2
+        if args.command == "sandbox-vacuum":
+            report = sandbox_vacuum(args.db_path, sandbox_dir=args.sandbox_dir)
+            _write_json_out(report, args.json_out, protected_dbs=(args.db_path,))
+            print(json.dumps(_sanitize_obj_surrogates(report), ensure_ascii=False, indent=2))
+            return 0 if report.get("status") == "ok" and report.get("source_unchanged") else 2
 
-    if args.command == "fleet-audit":
-        if args.targets:
-            targets = load_targets_file(Path(args.targets))
-        else:
-            targets = discover_default_fleet(Path(args.scan_dir) if args.scan_dir else Path.cwd())
-        html_out = Path(args.html) if args.html else None
-        json_out = Path(args.json_out) if args.json_out else None
-        report = run_fleet_audit(
-            targets=targets,
-            skip_quick_check=args.skip_quick_check,
-            min_rows=args.min_rows,
-            html_out=html_out,
-            json_out=json_out,
-        )
-        summary_payload = {
-            "summary": report["summary"],
-            "html_out": redact_path(html_out) if html_out else None,
-            "json_out": redact_path(json_out) if json_out else None,
-            "databases": [
-                {
-                    "name": d["name"],
-                    "status": d["status"],
-                    "grade": d["grade"],
-                    "db_mb": d["db_mb"],
-                    "wal_mb": d["wal_mb"],
-                    "fragmentation_pct": d["fragmentation_pct"],
-                    "integrity_ok": d["integrity_ok"],
-                    "unindexed_large_table_count": d["unindexed_large_table_count"],
-                    "recommendation_count": len((d.get("explain_audit") or {}).get("recommendations", [])),
-                    "elapsed_ms": d["elapsed_ms"],
-                }
-                for d in report["databases"]
-            ],
-        }
-        print(json.dumps(summary_payload, ensure_ascii=False, indent=2))
-        return 0
+        if args.command == "fleet-audit":
+            if args.targets:
+                targets = load_targets_file(Path(args.targets))
+            else:
+                targets = discover_default_fleet(Path(args.scan_dir) if args.scan_dir else Path.cwd())
+            html_out = Path(args.html) if args.html else None
+            json_out = Path(args.json_out) if args.json_out else None
+            report = run_fleet_audit(
+                targets=targets,
+                skip_quick_check=args.skip_quick_check,
+                min_rows=args.min_rows,
+                html_out=html_out,
+                json_out=json_out,
+            )
+            summary_payload = {
+                "summary": report["summary"],
+                "html_out": redact_path(html_out) if html_out else None,
+                "json_out": redact_path(json_out) if json_out else None,
+                "databases": [
+                    {
+                        "name": d["name"],
+                        "status": d["status"],
+                        "grade": d["grade"],
+                        "db_mb": d["db_mb"],
+                        "wal_mb": d["wal_mb"],
+                        "fragmentation_pct": d["fragmentation_pct"],
+                        "integrity_ok": d["integrity_ok"],
+                        "unindexed_large_table_count": d["unindexed_large_table_count"],
+                        "recommendation_count": len((d.get("explain_audit") or {}).get("recommendations", [])),
+                        "elapsed_ms": d["elapsed_ms"],
+                    }
+                    for d in report["databases"]
+                ],
+            }
+            print(json.dumps(_sanitize_obj_surrogates(summary_payload), ensure_ascii=False, indent=2))
+            return 0
+    except ValueError as exc:
+        print(json.dumps({"status": "error", "error": redact_text(str(exc))}, ensure_ascii=False), file=sys.stderr)
+        return 2
 
     return 1
 

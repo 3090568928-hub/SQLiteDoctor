@@ -1,5 +1,13 @@
 # Changelog
 
+## [Unreleased]
+
+### Security
+- **`SD-CONF-01` Overwrite & Reparse-Point Guard**: Added `_write_safe_report_file()` with atomic `O_EXCL` + `os.replace` writes, forbidden DB/script extension checks, symlink/NTFS reparse-point blocking (including `sandbox_vacuum` sandbox dir checks before and after `mkdir`), case-insensitive path & `os.path.samefile` hardlink checks against audited DBs and sidecars, and 16-byte `SQLite format 3\x00` magic header protection.
+- **`SD-CONF-02` Extended-Length Path & Special URI Hardening**: Hardened `build_ro_uri()` with `_strip_win_extended_prefix()` (`\\?\` and `\\?\UNC\`) and percent-encoding for `?`, `#`, `%`, `&`, spaces, and Unicode so read-only URI parameters cannot be truncated.
+- **`SD-CONF-03` SQL Comment Breakout & Surrogate Safety**: Added `_sql_comment_safe()` (stripping CR/LF/NUL from table/column names inside HTML `--` SQL comment blocks), hardened `q_ident()`, and added `_clean_surrogates()` / `_sanitize_obj_surrogates()` across JSON/HTML outputs.
+- Added 3 regression tests (`test_19`–`test_21`), bringing the suite to 21 functional + 4 privacy tests (25 total).
+
 ## 1.0.0 - 2026-12-29
 
 ### Added
