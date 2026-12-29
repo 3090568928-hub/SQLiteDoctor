@@ -1,75 +1,41 @@
-# 本地数据库只读体检仪（SQLiteDoctor）
+# SQLite 只读碎片与慢查询体检仪（SQLiteDoctor）
+
+> 纯标准库、强制只读打开的 SQLite 碎片、WAL 膨胀、慢查询与沙盒瘦身诊断工具。
 
 [![CI](https://github.com/3090568928-hub/SQLiteDoctor/actions/workflows/ci.yml/badge.svg)](https://github.com/3090568928-hub/SQLiteDoctor/actions/workflows/ci.yml)
-![Python](https://img.shields.io/badge/python-3.10%2B-blue)
-![Dependencies](https://img.shields.io/badge/deps-stdlib%20only-34d399)
-![License](https://img.shields.io/badge/license-MIT-slate)
+[![License: MIT](https://img.shields.io/badge/license-MIT-475569)](LICENSE)
 
-**只看绝不改：查清 SQLite 数据库碎片、WAL 日志膨胀、慢查询全表扫描，并在隔离沙盒里演练瘦身效果。**
+## 核心能力
 
-纯 Python 3.10+ 标准库实现，零外部依赖、强制只读打开数据库。仓库地址：[https://github.com/3090568928-hub/SQLiteDoctor](https://github.com/3090568928-hub/SQLiteDoctor)
+- **强制只读健康检查（`inspect`）**：经 `file:...?mode=ro&immutable=0` 只读 URI 与 `PRAGMA query_only = ON` 检查文件头、`quick_check` 完整性、B-Tree 空闲碎片率与 WAL 日志膨胀比。
+- **全表扫描审计（`explain-audit`）**：针对大表执行 `EXPLAIN QUERY PLAN`，定位缺失索引的全表扫描并输出可执行的 `CREATE INDEX` 建议。
+- **沙盒 `VACUUM` 基准演练（`sandbox-vacuum`）**：通过 SQLite Online Backup API 克隆隔离副本并在副本上运行 `VACUUM + ANALYZE`，量化体积缩减与耗时，原库零改动。
+- **批量巡检离线看板（`fleet-audit`）**：扫描目录或目标清单，导出双内联 SVG 的深蓝灰 HTML 报告与脱敏 JSON。
 
----
+## 快速开始
 
-## 它能帮你干什么
-
-- **强制只读体检，不怕把线上库搞坏**：用 `file:...?mode=ro&immutable=0` 加上 `PRAGMA query_only = ON` 打开目标库，检查文件头、`quick_check` 完整性、B-Tree 空闲碎片率与 WAL 日志膨胀比。
-- **自动揪出拖慢查询的全表扫描**：对大表执行 `EXPLAIN QUERY PLAN` 审计，找出没有走索引的查询，直接给出可复制执行的 `CREATE INDEX` 建索引建议。
-- **先在沙盒里试压缩，心里有底再动真库**：通过 SQLite Online Backup API 克隆一份隔离沙盒副本，在副本里跑 `VACUUM + ANALYZE`，量化对比瘦身前后的体积与耗时，原库一字节不碰。
-- **批量巡检多库并导出离线看板**：一条命令扫描整个目录或目标清单，生成双内联 SVG 的深蓝灰离线 HTML 报告与脱敏 JSON，双击即看。
-
----
-
-## 30 秒上手
-
-零第三方依赖，直接用 Python 3.10+（推荐加 `-B` 避免生成 `.pyc`）执行：
+仅依赖 Python 3.10+ 标准库，无需安装第三方包：
 
 ```bash
-# 查看版本与帮助信息
-python -B sqlite_doctor.py --version
-python -B sqlite_doctor.py --help
-
-# 对单个 SQLite 数据库做深度只读体检（碎片率 / WAL 膨胀 / 完整性）
+# 1. 单库只读深度体检（碎片率 / WAL 膨胀 / 完整性）
 python -B sqlite_doctor.py inspect path/to/app.db
 
-# 检测大表全表扫描并生成 CREATE INDEX 优化建议
+# 2. 检出大表全表扫描并生成建索引建议
 python -B sqlite_doctor.py explain-audit path/to/app.db --min-rows 1000
 
-# 在隔离沙盒副本里演练 VACUUM + ANALYZE 瘦身效果（原库零改动）
+# 3. 在隔离沙盒副本上评估 VACUUM + ANALYZE 瘦身收益
 python -B sqlite_doctor.py sandbox-vacuum path/to/app.db
 
-# 批量巡检目录或目标列表，导出双 SVG 深蓝灰离线 HTML 报告与脱敏 JSON
+# 4. 批量巡检目录或目标列表并生成离线 HTML 报告
 python -B sqlite_doctor.py fleet-audit --dir ./data --html state/fleet.html --json-out state/fleet.json
 python -B sqlite_doctor.py fleet-audit --targets targets.txt --html state/fleet.html
-
-# 运行字节编译与离线单元测试
-python -B -m compileall -q sqlite_doctor.py tests
-python -B -m unittest discover -s tests -v
 ```
 
----
+## 设计原则与安全边界
 
-## 工作原理
-
-```mermaid
-flowchart LR
-    A["目标 SQLite 数据库 (永不修改)"] --> B["只读 URI 打开 (mode=ro & query_only=ON)"]
-    B --> C["inspect: 文件头 / 完整性 / 碎片率与 WAL 膨胀"]
-    B --> D["explain-audit: 慢查询全表扫描与建索引建议"]
-    B --> E["Online Backup API 隔离沙盒副本"]
-    E --> F["VACUUM + ANALYZE 前后体积与耗时对比"]
-    C --> G["fleet-audit: 双 SVG 深蓝灰 HTML 与脱敏 JSON"]
-    D --> G
-```
-
----
-
-## 安全与隐私边界
-
-- **源库绝对只读**：采用 `mode=ro&immutable=0` 只读 URI 与 `PRAGMA query_only = ON` 双重保护，所有压缩/分析演练都在 Online Backup 沙盒副本中进行。
-- **零外部依赖、零联网**：纯 Python 标准库实现，不连外网、不安装额外包。
-- **结构化隐私门禁**：`tests/test_privacy.py` 使用通用正则拦截主机名、内网 IPv4、具体用户目录路径及非示例邮箱，并支持通过 `SQLITEDOCTOR_PRIVACY_DENYLIST` 或忽略提交的 `.privacy-denylist` 扩展自定义词表。
-- **开源协议**：[MIT License](LICENSE)。
+- **源库绝对只读**：双重只读保护（URI `mode=ro&immutable=0` 与 `PRAGMA query_only = ON`），全部压缩演练仅发生在隔离沙盒副本中。
+- **零外部依赖、零联网**：纯标准库实现，不发起任何外部请求。
+- **隐私正则门禁**：`tests/test_privacy.py` 检查主机名、内网 IPv4、用户目录路径与非示例邮箱，支持 `SQLITEDOCTOR_PRIVACY_DENYLIST` 与 `.privacy-denylist` 运行时扩展。
 
 ---
 
@@ -98,20 +64,11 @@ flowchart LR
 ## Quick Start
 
 ```bash
-# Version & help (0 external packages required)
 python -B sqlite_doctor.py --version
 python -B sqlite_doctor.py --help
-
-# Single DB deep read-only inspection
 python -B sqlite_doctor.py inspect path/to/app.db
-
-# Detect full-table scans & emit CREATE INDEX advice
 python -B sqlite_doctor.py explain-audit path/to/app.db --min-rows 1000
-
-# Benchmark VACUUM + ANALYZE on an isolated Online Backup copy (source untouched)
 python -B sqlite_doctor.py sandbox-vacuum path/to/app.db
-
-# Audit a directory or explicit target list and render offline dual-SVG HTML report
 python -B sqlite_doctor.py fleet-audit --dir ./data --html state/fleet.html --json-out state/fleet.json
 python -B sqlite_doctor.py fleet-audit --targets targets.txt --html state/fleet.html
 ```
